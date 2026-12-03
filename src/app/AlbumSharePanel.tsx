@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { prepareAlbum, buildVolume, uploadVolume, automaticShareUrl, sharingAction, type ShareAlbum } from './album-sharing';
 
 import { useSharingAuth, sharingAccessToken } from './sharing/SharingAuth';
-import { lovable } from '@/integrations/lovable';
+import { signInWithGoogle } from './sharing/google-sign-in';
 
 export default function AlbumSharePanel({ album, load, onClose }: { album: ShareAlbum; load: (index: number) => Promise<Blob>; onClose: () => void }) {
   const { user, ready } = useSharingAuth();
@@ -48,7 +48,7 @@ export default function AlbumSharePanel({ album, load, onClose }: { album: Share
   const signIn = async (provider: 'google') => {
     setError('');
     if (/^#\/project\/[A-Za-z0-9_-]+$/.test(location.hash)) sessionStorage.setItem('wicked_share_return', location.hash);
-    const result = await lovable.auth.signInWithOAuth(provider, { redirect_uri: location.origin });
+    void provider; const result = await signInWithGoogle();
     if (result.error) setError(result.error.message);
   };
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>

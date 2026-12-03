@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { LogOut } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { lovable } from '@/integrations/lovable';
+import { signInWithGoogle } from './google-sign-in';
 import { supabase } from '@/integrations/supabase/client';
 import { useSharingAuth } from './SharingAuth';
 
@@ -12,7 +12,7 @@ export default function SharingAccountCard() {
   const [error, setError] = useState('');
   const signIn = async () => {
     setError('');
-    const result = await lovable.auth.signInWithOAuth('google', { redirect_uri: location.origin });
+    const result = await signInWithGoogle();
     if (result.error) setError(result.error.message);
   };
   return <section className="mb-8 rounded-xl border border-border bg-card p-4 flex flex-wrap items-center justify-between gap-3">
