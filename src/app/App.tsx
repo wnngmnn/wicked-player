@@ -209,7 +209,9 @@ async function dbDel(key: string): Promise<void> {
 /** Saves an audio file to the local library folder when available. */
 async function saveTrackFile(id: string, file: File): Promise<{ audioKey: string; filePath?: string }> {
   const audioKey = `audio_${id}`;
-  const dir = await getLibraryDir(false);
+  // Uploads are user-initiated, so ask for folder access here as well. If the
+  // browser cannot show the prompt, browser storage remains a safe fallback.
+  const dir = await getLibraryDir(true);
   if (dir) {
     try {
       const filePath = await writeAudioFile(dir, id, file, file.name);
@@ -218,8 +220,13 @@ async function saveTrackFile(id: string, file: File): Promise<{ audioKey: string
       console.error("Local folder write failed, falling back to browser storage", err);
     }
   }
-  await dbPut(audioKey, file);
-  return { audioKey };
+  try {
+    await dbPut(audioKey, file);
+    return { audioKey };
+  } catch (err) {
+    console.error("Browser audio storage failed", err);
+    throw new Error("This song could not be saved. Free some browser storage or choose a music folder in Settings, then try again.");
+  }
 }
 
 /** Resolves a track's audio, from disk first then browser storage. */
@@ -575,9 +582,26 @@ function getAudioDuration(file: File): Promise<number> {
   return new Promise(resolve => {
     const a = new Audio();
     const url = URL.createObjectURL(file);
-    a.onloadedmetadata = () => { URL.revokeObjectURL(url); resolve(isFinite(a.duration) ? a.duration : 0); };
-    a.onerror = () => { URL.revokeObjectURL(url); resolve(0); };
+    let settled = false;
+    const finish = (duration: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      a.onloadedmetadata = null;
+      a.onerror = null;
+      a.removeAttribute("src");
+      a.load();
+      URL.revokeObjectURL(url);
+      resolve(Number.isFinite(duration) && duration > 0 ? duration : 0);
+    };
+    // Some browsers never fire metadata or error events for damaged/unsupported
+    // files. Duration is optional, so it must never prevent the upload itself.
+    const timer = window.setTimeout(() => finish(0), 8_000);
+    a.preload = "metadata";
+    a.onloadedmetadata = () => finish(a.duration);
+    a.onerror = () => finish(0);
     a.src = url;
+    a.load();
   });
 }
 
@@ -1665,6 +1689,7 @@ function AppInner() {
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const blobRef = useRef<string | null>(null);
+  const playRequestRef = useRef(0);
   const playerRef = useRef(player);
   const projectsRef = useRef(projects);
   const playTrackRef = useRef<(pid: string, idx: number, queue?: QueueItem[], queuePos?: number, quiet?: boolean) => Promise<boolean>>(() => Promise.resolve(false));
@@ -1902,16 +1927,24 @@ function AppInner() {
     if (!proj?.tracks[trackIndex]) return false;
     const track = proj.tracks[trackIndex];
     const audio = audioRef.current!;
+    const request = ++playRequestRef.current;
 
     audio.pause();
     if (blobRef.current) { URL.revokeObjectURL(blobRef.current); blobRef.current = null; }
 
-    const blob = await loadTrackFile(track);
+    let blob: Blob | null = null;
+    try {
+      blob = await loadTrackFile(track);
+    } catch (err) {
+      console.error("Could not read audio file", err);
+    }
+    if (request !== playRequestRef.current) return false;
     if (!blob) {
+      setPlayer(p => ({ ...p, isPlaying: false }));
       if (!quiet) {
         showToast(isFsSupported()
-          ? "Audio file not found — reconnect your music folder in Settings"
-          : "Audio file not found");
+          ? "Audio file not found — reconnect your music folder in Settings, then try again"
+          : "Audio file not found in this browser. Add the song again on this device.");
       }
       return false;
     }
@@ -1919,21 +1952,31 @@ function AppInner() {
     blobRef.current = URL.createObjectURL(blob);
     audio.src = blobRef.current;
     audio.volume = playerRef.current.volume;
+    setPlayer(p => ({
+      ...p,
+      projectId,
+      trackIndex,
+      isPlaying: false,
+      currentTime: 0,
+      queue: queue ?? p.queue,
+      queuePos: queuePos ?? p.queuePos,
+    }));
     try {
       await audio.play();
-      setPlayer(p => ({
-        ...p,
-        projectId,
-        trackIndex,
-        isPlaying: true,
-        currentTime: 0,
-        queue: queue ?? p.queue,
-        queuePos: queuePos ?? p.queuePos,
-      }));
+      if (request !== playRequestRef.current) { audio.pause(); return false; }
+      setPlayer(p => ({ ...p, isPlaying: true }));
       if (queuePos !== undefined) shufflePlayedRef.current.add(queuePos);
       return true;
     } catch (e) {
+      if (request !== playRequestRef.current) return false;
       console.error("Playback error", e);
+      setPlayer(p => ({ ...p, isPlaying: false }));
+      if (!quiet) {
+        const name = e instanceof DOMException ? e.name : "";
+        showToast(name === "NotAllowedError"
+          ? "Your browser blocked audio. Press Play once more to allow it."
+          : "This song cannot be played in your browser. Try the original MP3 or another browser.");
+      }
       return false;
     }
   }, [showToast]);
@@ -2006,9 +2049,19 @@ function AppInner() {
       audio.pause();
       setPlayer(p => ({ ...p, isPlaying: false }));
     } else if (audio.src) {
-      audio.play().then(() => setPlayer(p => ({ ...p, isPlaying: true }))).catch(console.error);
+      audio.play()
+        .then(() => setPlayer(p => ({ ...p, isPlaying: true })))
+        .catch(err => {
+          console.error("Playback resume failed", err);
+          showToast("Playback could not start. Try clicking the song again.");
+        });
+    } else {
+      const current = playerRef.current;
+      if (current.projectId) {
+        void playTrackRef.current(current.projectId, current.trackIndex, current.queue, current.queuePos);
+      }
     }
-  }, []);
+  }, [showToast]);
 
   const toggleShuffle = useCallback(() => {
     shufflePlayedRef.current = new Set([playerRef.current.queuePos]);
@@ -2474,7 +2527,10 @@ function AppInner() {
             nav(`/project/${proj.id}`);
           }}
           onCreateSingle={proj => {
-            setProjects(prev => [proj, ...prev]);
+            const next = [proj, ...projectsRef.current];
+            projectsRef.current = next;
+            setProjects(next);
+            void saveCollection("projects", next).catch(err => console.error("Failed to save uploaded single", err));
             setShowCreate(false);
             setSidebarTab("library");
           }}
@@ -3175,23 +3231,44 @@ function ProjectView({ projects, setProjects, player, playTrack, nav, showToast,
     );
   };
 
-  const handleAddTracks = async (files: FileList) => {
+  const handleAddTracks = async (files: FileList | File[]) => {
+    if (uploading) return;
     setUploading(true);
     const newTracks: Track[] = [];
-    for (const file of Array.from(files)) {
-      if (!file.type.includes("audio") && !file.name.match(/\.(mp3|wav|ogg|flac|aac|m4a)$/i)) continue;
-      const id = genId();
-      const mp3 = await ensureMp3(file);
-      const { audioKey, filePath } = await saveTrackFile(id, mp3);
-      const duration = await getAudioDuration(mp3);
-      const name = file.name.replace(/\.[^.]+$/, "");
-      newTracks.push({ id, name, audioKey, filePath, duration });
+    let failed = 0;
+    try {
+      for (const file of Array.from(files)) {
+        if (!file.type.includes("audio") && !file.name.match(/\.(mp3|wav|ogg|flac|aac|m4a|m4b|aif|aiff|opus|webm)$/i)) {
+          failed++;
+          continue;
+        }
+        const id = genId();
+        try {
+          const mp3 = await ensureMp3(file);
+          const { audioKey, filePath } = await saveTrackFile(id, mp3);
+          const duration = await getAudioDuration(mp3);
+          const name = file.name.replace(/\.[^.]+$/, "");
+          newTracks.push({ id, name, audioKey, filePath, duration });
+        } catch (err) {
+          failed++;
+          console.error(`Could not add ${file.name}`, err);
+        }
+      }
+      if (newTracks.length > 0) {
+        const allTracks = [...project.tracks, ...newTracks];
+        const nextProjects = projects.map(p => p.id === projectId ? { ...p, tracks: allTracks } : p);
+        setProjects(nextProjects);
+        // A new upload must survive an immediate tab close, not just the normal
+        // debounced library write.
+        void saveCollection("projects", nextProjects).catch(err => console.error("Failed to save uploaded tracks", err));
+        showToast(`${newTracks.length} track${newTracks.length > 1 ? "s" : ""} added${failed ? ` · ${failed} failed` : ""}`);
+        if (autoTag) await runTagging({ ...project, tracks: allTracks }, newTracks);
+      } else {
+        showToast(failed ? "No songs were added. Check the files and your music-folder access, then try again." : "Choose an audio file to add.");
+      }
+    } finally {
+      setUploading(false);
     }
-    const allTracks = [...project.tracks, ...newTracks];
-    update({ tracks: allTracks });
-    setUploading(false);
-    if (newTracks.length > 0) showToast(`${newTracks.length} track${newTracks.length > 1 ? "s" : ""} added`);
-    if (autoTag && newTracks.length > 0) await runTagging({ ...project, tracks: allTracks }, newTracks);
   };
 
 
@@ -3239,7 +3316,7 @@ function ProjectView({ projects, setProjects, player, playTrack, nav, showToast,
     e.preventDefault();
     setFileDragOver(false);
     const files = e.dataTransfer.files;
-    if (files.length) handleAddTracks(files);
+    if (files.length) void handleAddTracks(files);
   };
 
   return (
@@ -3404,7 +3481,7 @@ function ProjectView({ projects, setProjects, player, playTrack, nav, showToast,
               <Upload size={13} />
               {uploading ? "Adding…" : "Add Tracks"}
               <input type="file" accept="audio/*,.mp3,.wav,.ogg,.flac,.aac,.m4a" multiple className="hidden" disabled={uploading}
-                onChange={e => e.target.files && handleAddTracks(e.target.files)} />
+                onChange={e => { const selected = Array.from(e.target.files ?? []); e.target.value = ""; if (selected.length) void handleAddTracks(selected); }} />
             </label>
           </div>
         </div>
@@ -3415,7 +3492,7 @@ function ProjectView({ projects, setProjects, player, playTrack, nav, showToast,
             <Upload size={32} className="text-muted-foreground/30 group-hover:text-primary/50 transition-colors" />
             <p className="font-semibold text-muted-foreground">Drop audio files here or click to upload</p>
             <p className="text-xs text-muted-foreground/50">MP3, WAV, FLAC, AAC and more</p>
-            <input type="file" accept="audio/*" multiple className="hidden" onChange={e => e.target.files && handleAddTracks(e.target.files)} />
+            <input type="file" accept="audio/*,.mp3,.wav,.ogg,.flac,.aac,.m4a,.m4b,.aif,.aiff,.opus,.webm" multiple className="hidden" onChange={e => { const selected = Array.from(e.target.files ?? []); e.target.value = ""; if (selected.length) void handleAddTracks(selected); }} />
           </label>
         ) : (
           <TrackList
@@ -9181,6 +9258,7 @@ function SingleForm({ onClose, onCreate }: { onClose: () => void; onCreate: (p: 
   const [cover, setCover] = useState<string | null>(null);
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
   const [isPublic, setIsPublic] = useState(true);
 
   const canSubmit = title.trim() && audioFile && !uploading;
@@ -9188,34 +9266,42 @@ function SingleForm({ onClose, onCreate }: { onClose: () => void; onCreate: (p: 
   const submit = async () => {
     if (!canSubmit || !audioFile) return;
     setUploading(true);
-    const id = genId();
-    // Singles get only cover, title, artist and year written into the file.
-    let fileToSave: File = await ensureMp3(audioFile);
-    if (supportsId3(fileToSave.name, fileToSave.type)) {
-      try {
-        const coverBytes = await coverBytesFor({ coverDataUrl: cover } as Project);
-        const tagged = await writeId3Tags(fileToSave, {
-          title: title.trim(),
-          artist: artist.trim() || undefined,
-          year: new Date().getFullYear(),
-          cover: coverBytes,
-        });
-        fileToSave = new File([tagged], fileToSave.name, { type: "audio/mpeg" });
-      } catch { /* keep original file if tagging fails */ }
+    setUploadError("");
+    try {
+      const id = genId();
+      // Singles get only cover, title, artist and year written into the file.
+      let fileToSave: File = await ensureMp3(audioFile);
+      if (supportsId3(fileToSave.name, fileToSave.type)) {
+        try {
+          const coverBytes = await coverBytesFor({ coverDataUrl: cover } as Project);
+          const tagged = await writeId3Tags(fileToSave, {
+            title: title.trim(),
+            artist: artist.trim() || undefined,
+            year: new Date().getFullYear(),
+            cover: coverBytes,
+          });
+          fileToSave = new File([tagged], fileToSave.name, { type: "audio/mpeg" });
+        } catch { /* keep original file if tagging fails */ }
+      }
+      const { audioKey, filePath } = await saveTrackFile(id, fileToSave);
+      const duration = await getAudioDuration(fileToSave);
+      const project: Project = {
+        id,
+        name: title.trim(),
+        artist: artist.trim(),
+        coverDataUrl: cover,
+        isSingle: true,
+        isPublic,
+        tracks: [{ id: genId(), name: title.trim(), audioKey, filePath, duration }],
+        createdAt: Date.now(),
+      };
+      onCreate(project);
+    } catch (err) {
+      console.error("Single upload failed", err);
+      setUploadError(err instanceof Error ? err.message : "This song could not be added. Try again.");
+    } finally {
+      setUploading(false);
     }
-    const { audioKey, filePath } = await saveTrackFile(id, fileToSave);
-    const duration = await getAudioDuration(fileToSave);
-    onCreate({
-      id,
-      name: title.trim(),
-      artist: artist.trim(),
-      coverDataUrl: cover,
-      isSingle: true,
-      isPublic,
-      tracks: [{ id: genId(), name: title.trim(), audioKey, filePath, duration }],
-      createdAt: Date.now(),
-    });
-    setUploading(false);
   };
 
   return (
@@ -9278,9 +9364,9 @@ function SingleForm({ onClose, onCreate }: { onClose: () => void; onCreate: (p: 
           )}
           <input
             type="file"
-            accept="audio/*,.mp3,.wav,.ogg,.flac,.aac,.m4a"
+            accept="audio/*,.mp3,.wav,.ogg,.flac,.aac,.m4a,.m4b,.aif,.aiff,.opus,.webm"
             className="hidden"
-            onChange={e => { if (e.target.files?.[0]) setAudioFile(e.target.files[0]); }}
+            onChange={e => { if (e.target.files?.[0]) { setAudioFile(e.target.files[0]); setUploadError(""); } }}
           />
         </label>
       </div>
@@ -9289,8 +9375,9 @@ function SingleForm({ onClose, onCreate }: { onClose: () => void; onCreate: (p: 
         <span className="text-xs font-semibold text-muted-foreground">Visibility</span>
         <VisibilityToggle isPublic={isPublic} onChange={setIsPublic} />
       </div>
+      {uploadError && <p role="alert" className="mb-3 text-sm text-destructive">{uploadError}</p>}
       <button
-        onClick={submit}
+        onClick={() => void submit()}
         disabled={!canSubmit}
         className="w-full bg-primary text-white py-3.5 rounded-md font-bold text-sm hover:bg-primary/85 transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed shadow-md shadow-primary/20"
       >
