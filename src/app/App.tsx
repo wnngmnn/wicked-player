@@ -1688,6 +1688,7 @@ function AppInner() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const ensureAudioRef = useRef<(() => Promise<boolean>) | null>(null);
   const blobRef = useRef<string | null>(null);
   const playRequestRef = useRef(0);
   const playerRef = useRef(player);
@@ -1712,26 +1713,43 @@ function AppInner() {
     audio.volume = 0.8;
     audioRef.current = audio;
 
-    // Wire up Web Audio API analyser on first play (browsers require user gesture)
-    const initAnalyser = () => {
-      if (analyserRef.current) return;
+    // Create and resume Web Audio directly from the Play gesture. Creating it
+    // only after an async file load can leave it suspended: the UI says playing,
+    // but currentTime stays at zero and no sound reaches the speakers.
+    const ensureAudio = async (): Promise<boolean> => {
       try {
-        const ctx = new AudioContext();
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 1024;              // finer bass resolution for 808s
-        analyser.smoothingTimeConstant = 0.62; // snappier response to hits
-        analyser.minDecibels = -78;
-        analyser.maxDecibels = -18;            // more headroom => taller motion
-        const src = ctx.createMediaElementSource(audio);
-        src.connect(analyser);
-        analyser.connect(ctx.destination);
-        audioCtxRef.current = ctx;
-        analyserRef.current = analyser;
-      } catch (e) { console.warn("AudioContext failed:", e); }
+        let ctx = audioCtxRef.current;
+        if (!ctx || ctx.state === "closed") {
+          ctx = new AudioContext();
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;              // finer bass resolution for 808s
+          analyser.smoothingTimeConstant = 0.62; // snappier response to hits
+          analyser.minDecibels = -78;
+          analyser.maxDecibels = -18;            // more headroom => taller motion
+          const src = ctx.createMediaElementSource(audio);
+          src.connect(analyser);
+          analyser.connect(ctx.destination);
+          audioCtxRef.current = ctx;
+          analyserRef.current = analyser;
+        }
+        if (ctx.state !== "running") await ctx.resume();
+        return ctx.state === "running";
+      } catch (e) {
+        console.warn("AudioContext failed:", e);
+        return false;
+      }
     };
-    audio.addEventListener("play", initAnalyser, { once: true });
+    ensureAudioRef.current = ensureAudio;
+    const onPlay = () => { void ensureAudio(); };
+    audio.addEventListener("play", onPlay);
 
-    return () => { audio.pause(); audio.src = ""; audioCtxRef.current?.close(); };
+    return () => {
+      audio.removeEventListener("play", onPlay);
+      audio.pause();
+      audio.src = "";
+      ensureAudioRef.current = null;
+      void audioCtxRef.current?.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -1927,6 +1945,9 @@ function AppInner() {
     if (!proj?.tracks[trackIndex]) return false;
     const track = proj.tracks[trackIndex];
     const audio = audioRef.current!;
+    // This runs before the first await, while the browser still recognizes the
+    // user's click/key press as permission to start sound.
+    const soundReady = ensureAudioRef.current?.() ?? Promise.resolve(true);
     const request = ++playRequestRef.current;
 
     audio.pause();
@@ -1963,7 +1984,14 @@ function AppInner() {
     }));
     try {
       await audio.play();
+      const soundOn = await soundReady;
       if (request !== playRequestRef.current) { audio.pause(); return false; }
+      if (!soundOn) {
+        audio.pause();
+        setPlayer(p => ({ ...p, isPlaying: false }));
+        showToast("Your browser blocked sound. Press Play again to enable audio.");
+        return false;
+      }
       setPlayer(p => ({ ...p, isPlaying: true }));
       if (queuePos !== undefined) shufflePlayedRef.current.add(queuePos);
       return true;
@@ -2049,8 +2077,17 @@ function AppInner() {
       audio.pause();
       setPlayer(p => ({ ...p, isPlaying: false }));
     } else if (audio.src) {
+      const soundReady = ensureAudioRef.current?.() ?? Promise.resolve(true);
       audio.play()
-        .then(() => setPlayer(p => ({ ...p, isPlaying: true })))
+        .then(async () => {
+          if (!(await soundReady)) {
+            audio.pause();
+            setPlayer(p => ({ ...p, isPlaying: false }));
+            showToast("Your browser blocked sound. Press Play again to enable audio.");
+            return;
+          }
+          setPlayer(p => ({ ...p, isPlaying: true }));
+        })
         .catch(err => {
           console.error("Playback resume failed", err);
           showToast("Playback could not start. Try clicking the song again.");
